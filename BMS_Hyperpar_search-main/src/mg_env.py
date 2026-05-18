@@ -9,9 +9,12 @@ import random
 import numpy as np
 import pandas as pd
 import os
+from pathlib import Path
 from matplotlib import pyplot as plt
 # Run only if Kernel is dying due to matplotlib plt command
 os.environ["KMP_DUPLICATE_LIB_OK"]="TRUE"
+# Toggle verbose per-step prints
+VERBOSE = False
 import gym
 # Trying out if this works for others. from gym import spaces had some issues
 import gym.spaces as spaces
@@ -21,8 +24,12 @@ from openpyxl import load_workbook
 # Default parameters for
 # From Taha's code
 # days range
-DEFAULT_DAY0=0
-DEFAULT_DAYN=300
+DEFAULT_DAY0 = 0
+DEFAULT_DAYN = 365    # full year of data
+DEFAULT_DAY0_TRAIN = 0
+DEFAULT_DAYN_TRAIN = 300
+DAY0_EVAL = 300
+DAYN_EVAL = 365
 # PV power generated in the microgrid
 # DEFAULT_POWER_GENERATED = np.genfromtxt("Nim-PV.csv", delimiter=',', skip_header=0, usecols=[-1])
 
@@ -32,13 +39,36 @@ DEFAULT_DAYN=300
 # data link for pc simulation
 # DEFAULT_TOU_PRICE = np.genfromtxt("c:\\RL-Git-Projects\\BMS-DQN\\datasets\\Prices.csv", delimiter=';', skip_header=1, usecols=[-1])
 
-# Synthetic 48-hour price series used when the original dataset is unavailable.
-DEFAULT_TOU_PRICE = np.array([
-    0.12, 0.11, 0.10, 0.09, 0.09, 0.10, 0.12, 0.15, 0.18, 0.21, 0.24, 0.26,
-    0.28, 0.30, 0.31, 0.32, 0.31, 0.29, 0.27, 0.24, 0.20, 0.17, 0.14, 0.12,
-    0.12, 0.11, 0.10, 0.09, 0.09, 0.10, 0.12, 0.15, 0.18, 0.21, 0.24, 0.26,
-    0.28, 0.30, 0.31, 0.32, 0.31, 0.29, 0.27, 0.24, 0.20, 0.17, 0.14, 0.12,
-], dtype=np.float32)
+def _load_default_tou_price():
+    price_path = Path(__file__).with_name("Prices.csv")
+    if price_path.exists():
+        try:
+            prices = np.genfromtxt(
+                price_path,
+                delimiter=";",
+                skip_header=1,
+                usecols=1,
+                dtype=np.float32,
+            )
+            prices = np.atleast_1d(prices)
+            prices = prices[np.isfinite(prices)]
+            if prices.size > 0:
+                if float(np.max(prices)) > 5.0:
+                    prices = prices / 100.0
+                return prices.astype(np.float32)
+        except Exception:
+            pass
+
+    # Synthetic fallback used when the CSV is unavailable or unreadable.
+    return np.array([
+        0.12, 0.11, 0.10, 0.09, 0.09, 0.10, 0.12, 0.15, 0.18, 0.21, 0.24, 0.26,
+        0.28, 0.30, 0.31, 0.32, 0.31, 0.29, 0.27, 0.24, 0.20, 0.17, 0.14, 0.12,
+        0.12, 0.11, 0.10, 0.09, 0.09, 0.10, 0.12, 0.15, 0.18, 0.21, 0.24, 0.26,
+        0.28, 0.30, 0.31, 0.32, 0.31, 0.29, 0.27, 0.24, 0.20, 0.17, 0.14, 0.12,
+    ], dtype=np.float32)
+
+
+DEFAULT_TOU_PRICE = _load_default_tou_price()
 
 # DEFAULT_PEN_UNB = 50000
 
@@ -168,7 +198,10 @@ class Battery():
 
 class Grid:
     def __init__(self, tou_price):
-        self.sell_prices = tou_price
+        # Price the grid charges to buy energy from it
+        self.buy_prices = np.array(tou_price, dtype=np.float32)
+        # Price the grid pays when we sell energy (lower than buy price)
+        self.sell_prices = np.array(tou_price, dtype=np.float32) * 0.7
         self.exchange_ability = 200    # 200 kW
         self.time = 0
     
@@ -176,10 +209,19 @@ class Grid:
     def set_time(self, time):
         self.time = time
 
-    def _get_cost(self, p_ex):
-        # Keep indexing robust even when a short synthetic price vector is used.
+    def _get_buy_cost(self, p_ex):
+        # Cost to buy p_ex energy from the grid at current time
+        idx = self.time % len(self.buy_prices)
+        return (self.buy_prices[idx]) * p_ex
+
+    def _get_sell_benefit(self, p_ex):
+        # Benefit gained by selling p_ex energy to the grid at current time
         idx = self.time % len(self.sell_prices)
-        return (self.sell_prices[idx])*p_ex
+        return (self.sell_prices[idx]) * p_ex
+
+    # Backwards-compatible alias (returns buy cost)
+    def _get_cost(self, p_ex):
+        return self._get_buy_cost(p_ex)
 
 # class DG:
 #     def __init__(self, a_factor, b_factor):
@@ -316,11 +358,57 @@ class MicroGridEnv(gym.Env):
 
     def _simple_reward(self, sell_benefit, buy_cost, battery_cost):
         soc_t = float(self.battery.current_capacity)
-        soc_penalty = self.soc_penalty * (
-            (max(0.0, self.boundary_soc_low - soc_t) ** 2)
-            + (max(0.0, soc_t - self.boundary_soc_high) ** 2)
+
+        # 1. Profit (normalized to [-1, +1])
+        profit = float(sell_benefit) - float(buy_cost)
+        profit_norm = max(-1.0, min(1.0, profit / 50.0))
+
+        # 2. Battery penalty
+        battery_penalty = min(0.2, (float(battery_cost) / 5.0) * 0.3)
+
+        # 3. SOC penalty
+        if soc_t < self.boundary_soc_low:
+            soc_penalty = min(1.0, (self.boundary_soc_low - soc_t) / max(1e-6, self.boundary_soc_low))
+        elif soc_t > self.boundary_soc_high:
+            soc_penalty = min(1.0, (soc_t - self.boundary_soc_high) / max(1e-6, (1.0 - self.boundary_soc_high)))
+        else:
+            soc_penalty = 0.0
+
+        # 4. Shaping bonus
+        soc_mid = (self.boundary_soc_low + self.boundary_soc_high) / 2.0
+        soc_range = max(1e-6, (self.boundary_soc_high - self.boundary_soc_low) / 2.0)
+        soc_distance = abs(soc_t - soc_mid) / soc_range
+        shaping_bonus = 0.2 * (1.0 - min(1.0, soc_distance))
+
+        # 5. Price alignment
+        price_t = float(self.grid.sell_prices[self.grid.time % len(self.grid.sell_prices)])
+        max_price = max(1e-6, float(np.max(np.abs(self.grid.sell_prices))))
+        p_norm = price_t / max_price
+
+        energy_change = float(self.battery.energy_change)
+        max_energy = 80.0
+
+        if energy_change > 0:
+            alignment_bonus = 0.15 * (1.0 - p_norm) * (energy_change / max_energy)
+        else:
+            alignment_bonus = 0.15 * p_norm * (abs(energy_change) / max_energy)
+
+        alignment_bonus = max(-0.15, min(0.15, alignment_bonus))
+
+        # 6. Final reward
+        reward = (
+            profit_norm
+            - battery_penalty
+            - (0.5 * soc_penalty)
+            + shaping_bonus
+            + alignment_bonus
         )
-        return sell_benefit - buy_cost - 0.01 * battery_cost - soc_penalty
+        if 'VERBOSE' in globals() and VERBOSE:
+            print(
+                f"profit_norm={profit_norm:.3f} | battery_pen={battery_penalty:.3f} | soc_pen={soc_penalty:.3f} | soc_t={soc_t:.3f} | bonus={shaping_bonus:.3f} | align={alignment_bonus:.3f}"
+            )
+
+        return float(reward)
 
 
     def _simple_similar_reward(self, sell_benefit, buy_cost, battery_cost):
@@ -620,12 +708,16 @@ class MicroGridEnv(gym.Env):
         #         deficient_penalty = self.penalty_coefficient
 
 
-        if total_current_output >= 0:# it is in charging mode (+ive energy change) so importing power from grid
-            buy_cost = self.grid._get_cost(total_current_output)   #buy cost from grid
-        else:# discharging mode <0 so selling power to grid, so it is selling  
-            sell_benefit=self.grid._get_cost(abs(total_current_output))
+        if total_current_output >= 0:  # charging mode (+ive energy change) so importing power from grid
+            buy_cost = self.grid._get_buy_cost(total_current_output)
+        else:  # discharging mode <0 so selling power to grid
+            sell_benefit = self.grid._get_sell_benefit(abs(total_current_output))
 
         battery_cost=self.battery._get_cost(self.battery.energy_change) # we set it as 0 this time 
+        if VERBOSE:
+            print(f"sell:    {sell_benefit}")
+            print(f"buy:     {buy_cost}")
+            print(f"battery: {battery_cost}")
         # dg_cost = self.dg._get_cost(self.dg.current_output)
     
         # SOC constraints
@@ -997,43 +1089,44 @@ class MicroGridEnv(gym.Env):
 
 
 if __name__ == '__main__':
-    # Testing the environment
-    # Initialize the environment
+    # Batch runner: run `total_episodes` in batches of `batch_size` and print summaries.
+    total_episodes = 200
+    batch_size = 50
+
     env = MicroGridEnv()
     env.seedy(1)
-    # Save the rewards in a list
-    rewards = []
-    for _ in range(5):
-        # reset the environment to the initial state
+
+    episode_rewards = []
+    log_lines = []
+    for ep in range(1, total_episodes + 1):
         state = env.reset()
-        # Call render to prepare the visualization
-
-        # Interact with the environment (here we choose random actions) until the terminal state is reached
-
+        ep_reward = 0.0
         while True:
-            # Pick a random action (not by trained agent) from the action space (here we pick an index between 0 and 80) 
             action = env.action_space.sample()
-            # action =[np.argmax(action[0:4]),np.argmax(action[4:9]),np.argmax(action[9:11]),np.argmax(action[11:])]
-            #action=[1,2,0,0]
-            # Using the index we get the actual action that we will send to the environment
-            # print(ACTIONS[action])
-            print(action)
-            # Perform a step in the environment given the chosen action
+            if VERBOSE:
+                print(action)
             state, reward, terminal, _ = env.step(action)
-            #state, reward, terminal, _ = env.step(list(action))
-            
             env.render()
-            #print(reward)
-            rewards.append(reward)
+            ep_reward += float(reward)
             if terminal:
                 break
-        print("Total Reward:", sum(rewards))
 
-    # Plot the TCL SOCs
-    states = np.array(rewards)
-    plt.plot(rewards)
-    plt.title("rewards")
-    plt.xlabel("Time")
-    plt.ylabel("rewards")
-    plt.show()
+        episode_rewards.append(ep_reward)
+        log_lines.append(f"Episode {ep}: total_reward={ep_reward}\n")
+
+        # Batch summary
+        if ep % batch_size == 0:
+            batch_start = ep - batch_size + 1
+            batch_rewards = episode_rewards[batch_start - 1 : ep]
+            batch_total = float(sum(batch_rewards))
+            batch_avg = float(np.mean(batch_rewards))
+            summary = f"Batch {batch_start}-{ep}: total={batch_total:.6f}, avg={batch_avg:.6f}"
+            print(summary)
+            log_lines.append(summary + "\n")
+
+    # Save log
+    with open("run_200_batch50.log", "w") as f:
+        f.writelines(log_lines)
+
+    print("Run complete. Log written to run_200_batch50.log")
 
